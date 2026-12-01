@@ -215,6 +215,33 @@ struct Loaded {
     tok: Arc<crate::tokenizer::Tokenizer>, // to count a prompt's tokens before sending it (the agent fits chats to the context)
 }
 
+/// What GET /metrics reports: the request in flight and the last requests (numbers only, no text).
+struct Met { freq: Vec<Vec<u16>>, state: u8, prompt_total: usize, reused: usize, generated: usize, n: u64, cache: String, recs: Vec<Json> }
+static MET: Mutex<Met> = Mutex::new(Met { freq: Vec::new(), state: 0, prompt_total: 0, reused: 0, generated: 0, n: 0, cache: String::new(), recs: Vec::new() });
+
+fn metrics_json() -> Json {
+    let m = MET.lock().unwrap();
+    let pk_last = *crate::PK_LAST.lock().unwrap();
+    let (hits, misses) = crate::cuda::moe_totals();
+    let (pd, pt, _, _) = crate::cuda::PROGRESS.get();
+    obj(vec![
+        ("state", str(["idle", "reading", "generating"][m.state as usize % 3])),
+        ("prompt_total", num(m.prompt_total as f64)),
+        ("prompt_done", num(pd as f64)),
+        ("prompt_read", num(if pt > 0 { (crate::cuda::READ_OFFSET.load(std::sync::atomic::Ordering::Relaxed) + pd) as f64 } else { 0.0 })),
+        ("prompt_pass_total", num(pt as f64)),
+        ("reused", num(m.reused as f64)),
+        ("generated", num(m.generated as f64)),
+        ("requests_total", num(m.n as f64)),
+        ("expert_cache", str(&m.cache)),
+        ("park", { let (pa, re, ev, cnt, by, mx, bud) = crate::park_stats(); obj(vec![("parks", num(pa as f64)), ("restores", num(re as f64)), ("evictions", num(ev as f64)), ("parked", num(cnt as f64)), ("bytes", num(by as f64)), ("max", num(mx as f64)), ("budget_bytes", num(bud as f64)), ("last_event", str(["", "parked", "restored"][pk_last.0 as usize % 3])), ("last_tokens", num(pk_last.1 as f64)), ("last_at", num(pk_last.2))]) }),
+        ("expert_freq", Json::Arr(m.freq.iter().map(|l| Json::Arr(l.iter().map(|&v| num(v as f64)).collect())).collect())),
+        ("expert_hits", num(hits as f64)),
+        ("expert_misses", num(misses as f64)),
+        ("requests", Json::Arr(m.recs.clone())),
+    ])
+}
+
 #[derive(Default)]
 struct Status {
     current: Option<Loaded>,
@@ -784,8 +811,23 @@ fn run(engine: &mut Engine, model: &str, job: Job) {
     let mut all = String::new(); // the reply so far, for its sentences
     let mut tags = job.style.spoken.then(VoiceTags::default);
     speed::start(ids.len() - reused, t0);
+    {
+        let mut m = MET.lock().unwrap();
+        m.state = 1;
+        m.prompt_total = ids.len();
+        m.reused = reused;
+        m.generated = 0;
+    }
+    let mut first_tok: Option<f64> = None;
+    crate::cuda::READ_OFFSET.store(keep, std::sync::atomic::Ordering::Relaxed);
+    let (h0, m0) = crate::cuda::moe_totals();
     let result = engine.generate_with(&ids[keep..], max_new, &mut sampler, &mut |id| {
         speed::token();
+        if first_tok.is_none() {
+            first_tok = Some(t0.elapsed().as_secs_f64());
+            MET.lock().unwrap().state = 2;
+        }
+        MET.lock().unwrap().generated += 1;
         let piece = utf8.push(&tok.token_bytes(id, true));
         let piece = match tags.as_mut() {
             Some(t) => t.push(&piece),
@@ -821,6 +863,40 @@ fn run(engine: &mut Engine, model: &str, job: Job) {
         Ok(true)
     });
     speed::finish(result.as_ref().ok().map(|st| (st.gen_tokens, st.gen_secs)));
+    {
+        let mut m = MET.lock().unwrap();
+        m.state = 0;
+        if let Ok(st) = &result {
+            m.n += 1;
+            let id = m.n;
+            let ft = first_tok.unwrap_or(0.0);
+            let new = (ids.len() - reused) as f64;
+            let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+            m.recs.push(obj(vec![
+                ("id", num(id as f64)),
+                ("time", num(t)),
+                ("prompt_tokens", num(ids.len() as f64)),
+                ("reused", num(reused as f64)),
+                ("output_tokens", num(st.gen_tokens as f64)),
+                ("duration_s", num(t0.elapsed().as_secs_f64())),
+                ("first_token_s", num(ft)),
+                ("prefill_tps", num(if ft > 0.0 { new / ft } else { 0.0 })),
+                ("decode_tps", num(st.gen_tokens as f64 / st.gen_secs.max(1e-9))),
+                ("hit_rate", { let (h1, m1) = crate::cuda::moe_totals(); let (dh, dm) = (h1 - h0, m1 - m0); if dh + dm > 0 { num(dh as f64 / (dh + dm) as f64) } else { Json::Null } }),
+            ]));
+            if m.recs.len() > 100 {
+                m.recs.remove(0);
+            }
+        }
+        if let crate::Backend::Gpu(g, _) = &engine.backend {
+            if let Some(c) = g.expert_cache() {
+                m.cache = c;
+            }
+            if let Some(f) = g.expert_freq() {
+                m.freq = f;
+            }
+        }
+    }
     match result {
         Ok(st) => {
             if !held.is_empty() {
@@ -1509,7 +1585,7 @@ fn handle(mut conn: TcpStream, work: &mpsc::Sender<Work>, shared: &Shared) -> Re
         if who.is_none() && req.method == "GET" && p == "/classic" {
             return redirect_with_cookie(&mut conn, "/", ""); // signing in happens on the new page
         }
-        let public = req.method == "OPTIONS" || is_page || (req.method == "GET" && (p == "/health" || VENDOR.iter().any(|v| v.0 == p)));
+        let public = req.method == "OPTIONS" || is_page || (req.method == "GET" && (p == "/health" || p == "/metrics" || VENDOR.iter().any(|v| v.0 == p)));
         if who.is_none() && !public {
             let body = obj(vec![("error", obj(vec![("message", str("this ghost-infer needs an access key (Authorization: Bearer <key>)")), ("type", str("authentication_error"))]))]).to_string();
             let head = format!(
@@ -1985,6 +2061,7 @@ fn handle(mut conn: TcpStream, work: &mpsc::Sender<Work>, shared: &Shared) -> Re
             let (_, body, content_type) = VENDOR.iter().find(|v| v.0 == p).unwrap();
             return respond_file(&mut conn, body, content_type, "public, max-age=31536000, immutable");
         }
+        ("GET", "/metrics") => return respond(&mut conn, 200, &metrics_json()),
         ("GET", "/health") => return respond(&mut conn, 200, &obj(vec![("status", str("ok"))])),
         ("GET", "/v1/models") => {
             let m = obj(vec![("id", str(model_id)), ("object", str("model")), ("created", num(created as f64)), ("owned_by", str("ghost-infer")), ("context_length", num(ctx as f64))]);

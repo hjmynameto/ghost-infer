@@ -6592,6 +6592,9 @@ pub struct Progress {
     on_disk: AtomicBool, // waiting for the prefetch thread's read right now
 }
 
+/// Prompt tokens read before the pass now running (the cached part and earlier passes), for GET /metrics.
+pub static READ_OFFSET: AtomicUsize = AtomicUsize::new(0);
+
 pub static PROGRESS: Progress = Progress {
     done: AtomicUsize::new(0),
     total: AtomicUsize::new(0),
@@ -7443,6 +7446,11 @@ impl ExpertCache {
             for &(e, _) in picks {
                 self.freq[l][e] = self.freq[l][e].saturating_add(1);
             }
+        }
+        if !prompt && self.cacheable[l] && self.slots() > 0 {
+            let h = picks.iter().filter(|&&(e, _)| self.slot_of[l][e] >= 0).count() as u64;
+            NOTE_HITS.fetch_add(h, Ordering::Relaxed);
+            NOTE_MISSES.fetch_add(picks.len() as u64 - h, Ordering::Relaxed);
         }
         if !self.cacheable[l] || self.slots() == 0 {
             return;
@@ -8777,6 +8785,9 @@ impl GpuModel {
             PROGRESS.done.store(done, Ordering::Relaxed);
         }
         PROGRESS.total.store(0, Ordering::Relaxed);
+        if result.is_ok() {
+            READ_OFFSET.fetch_add(tokens.len(), Ordering::Relaxed);
+        }
         result
     }
 
@@ -10105,6 +10116,11 @@ impl GpuModel {
     }
 
     /// The GPU expert cache's state, if this model has one yet.
+    /// How often each expert was picked lately, per layer (for GET /metrics): None before the cache exists.
+    pub fn expert_freq(&self) -> Option<Vec<Vec<u16>>> {
+        self.cache.borrow().as_ref().map(|c| c.freq.clone())
+    }
+
     pub fn expert_cache(&self) -> Option<String> {
         self.cache.borrow().as_ref().map(ExpertCache::describe)
     }
@@ -10693,6 +10709,13 @@ pub fn set_moe_gpu_only(on: bool) {
 fn moe_stats_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("GHOST_INFER_MOE_STATS").is_some())
+}
+static NOTE_HITS: AtomicU64 = AtomicU64::new(0);
+static NOTE_MISSES: AtomicU64 = AtomicU64::new(0);
+static MOE_TOTAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Expert-cache hits and misses since the engine started (for GET /metrics; never reset).
+pub fn moe_totals() -> (u64, u64) {
+    (NOTE_HITS.load(Ordering::Relaxed), NOTE_MISSES.load(Ordering::Relaxed))
 }
 fn moe_stat(i: usize, v: u64) {
     MOE_STATS[i].fetch_add(v, Ordering::Relaxed);

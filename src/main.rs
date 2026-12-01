@@ -579,6 +579,18 @@ struct Parked {
 
 /// Conversations parked at most, and shorter ones not parked (reading them again costs about what a copy does).
 const PARKED_MAX: usize = 5;
+/// Park counters for GET /metrics: parks, restores, evictions, parked now, bytes held.
+pub static PK: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// The last park (1) or restore (2): (kind, tokens, unix seconds).
+pub static PK_LAST: std::sync::Mutex<(u8, u64, f64)> = std::sync::Mutex::new((0, 0, 0.0));
+fn pk_event(kind: u8, tokens: usize) {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    *PK_LAST.lock().unwrap() = (kind, tokens as u64, t);
+}
+pub fn park_stats() -> (u64, u64, u64, u64, u64, usize, usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (PK[0].load(Relaxed), PK[1].load(Relaxed), PK[2].load(Relaxed), PK[3].load(Relaxed), PK[4].load(Relaxed), PARKED_MAX, park_budget())
+}
 const PARK_MIN: usize = 512;
 
 /// System memory parked conversations may hold: GHOST_INFER_PARK_MB, 2048 by default (a 17K-token conversation
@@ -829,7 +841,13 @@ impl Engine<'_> {
         if let Some((i, n)) = back {
             let p = self.parked.remove(i);
             self.park_now();
-            return self.put_back(p).unwrap_or(0).min(n);
+            self.sync_parked();
+            let r = self.put_back(p).unwrap_or(0).min(n);
+            if r > 0 {
+                PK[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                pk_event(2, r);
+            }
+            return r;
         }
         // a request that follows neither is another conversation: keep this one for when it comes back
         if live + PARK_MIN <= self.hist.len() {
@@ -853,6 +871,8 @@ impl Engine<'_> {
                 self.clock += 1;
                 let (n, mb) = (self.hist.len(), state.bytes() >> 20);
                 self.parked.push(Parked { tokens: self.hist.clone(), state, used: self.clock });
+                PK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                pk_event(1, n);
                 self.sweep_parked();
                 eprintln!("[parked {n} tokens ({mb} MB), {} in system memory]", self.parked.len());
             }
@@ -879,6 +899,12 @@ impl Engine<'_> {
         Some(pos)
     }
 
+    fn sync_parked(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        PK[3].store(self.parked.len() as u64, Relaxed);
+        PK[4].store(self.parked.iter().map(|p| p.state.bytes() as u64).sum(), Relaxed);
+    }
+
     /// Drops parked conversations, least recently used first, until there are PARKED_MAX at most and they fit
     /// park_budget(). One still in play is never the oldest: its client sends it every turn.
     fn sweep_parked(&mut self) {
@@ -887,7 +913,9 @@ impl Engine<'_> {
             let (i, _) = self.parked.iter().enumerate().min_by_key(|(_, p)| p.used).expect("not empty");
             let p = self.parked.remove(i);
             eprintln!("[dropped a parked conversation of {} tokens]", p.tokens.len());
+            PK[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        self.sync_parked();
     }
 
     /// The cache for a prompt `ids` of which it holds the first `keep` tokens: when it lacks the prompt's
